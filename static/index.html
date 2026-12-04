@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Checkza</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <!-- Giriş / kayıt ekranı -->
+  <main id="giris-ekrani" class="kart" hidden>
+    <p class="marka">Checkza</p>
+    <h1 id="giris-baslik">Giriş Yap</h1>
+
+    <form id="giris-formu" class="form-dikey">
+      <label for="kullanici-adi">Kullanıcı adı</label>
+      <input id="kullanici-adi" type="text" autocomplete="username"
+             minlength="3" maxlength="30" required>
+
+      <label for="sifre">Şifre</label>
+      <input id="sifre" type="password" autocomplete="current-password"
+             minlength="8" maxlength="128" required>
+      <p id="sifre-ipucu" class="ipucu" hidden>En az 8 karakter.</p>
+
+      <p id="giris-mesaj" class="mesaj" role="alert" hidden></p>
+
+      <button id="giris-butonu" type="submit" class="buton ekle genis">Giriş Yap</button>
+    </form>
+
+    <p class="degistir">
+      <span id="degistir-soru">Hesabın yok mu?</span>
+      <button id="degistir-butonu" type="button" class="link-buton">Kayıt Ol</button>
+    </p>
+  </main>
+
+  <!-- Görev listesi ekranı -->
+  <main id="liste-ekrani" class="kart" hidden>
+    <div class="ust">
+      <h1>Checkza</h1>
+      <div class="kullanici">
+        <span id="kullanici-etiketi"></span>
+        <button id="cikis-butonu" type="button" class="link-buton">Çıkış Yap</button>
+      </div>
+    </div>
+
+    <form id="gorev-formu" class="ekleme">
+      <input id="gorev-girisi" type="text" maxlength="200"
+             placeholder="Yeni görev yaz" aria-label="Yeni görev" autocomplete="off">
+      <button type="submit" class="buton ekle">Görev Ekle</button>
+    </form>
+
+    <p id="mesaj" class="mesaj" role="alert" hidden></p>
+
+    <ul id="gorev-listesi" class="liste"></ul>
+    <p id="bos-mesaj" class="bos" hidden>Henüz görev yok. Yukarıdan ilk görevini ekle.</p>
+  </main>
+
+  <script src="/static/script.js"></script>
+</body>
+</html>
