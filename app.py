@@ -8,18 +8,37 @@ from functools import wraps
 from pathlib import Path
 
 from flask import Flask, g, jsonify, request, send_from_directory, session
+from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash, generate_password_hash
 
 BASE = Path(__file__).parent
 DB_YOLU = BASE / "nexora.db"
 ANAHTAR_DOSYASI = BASE / "secret.key"
 
+# DATABASE_URL tanımlıysa PostgreSQL (internetteki kalıcı veritabanı),
+# tanımlı değilse bilgisayarındaki SQLite dosyası kullanılır.
+DATABASE_URL = os.environ.get("DATABASE_URL")
+POSTGRES = bool(DATABASE_URL)
+
+if POSTGRES:
+    import psycopg
+    from psycopg.rows import dict_row
+
+    BENZERSIZLIK_HATASI = psycopg.errors.UniqueViolation
+else:
+    BENZERSIZLIK_HATASI = sqlite3.IntegrityError
+
 app = Flask(__name__, static_folder="static", static_url_path="/static")
+
+# Yayında (Render) istek bir ara sunucudan geçer. ProxyFix, ziyaretçinin gerçek IP'sini
+# ara sunucunun eklediği başlıktan güvenli şekilde okur (giriş denemesi sınırı için lazım).
+if os.environ.get("PRODUCTION") == "1":
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1)
 
 
 # ---------- Gizli anahtar (oturum çerezlerini imzalar) ----------
 def gizli_anahtari_al():
-    """Önce ortam değişkenine bakar (yayında bunu kullanacağız).
+    """Önce ortam değişkenine bakar (yayında bunu kullanıyoruz).
     Yoksa bilgisayarında bir kez üretip secret.key dosyasına kaydeder."""
     ortam = os.environ.get("SECRET_KEY")
     if ortam:
@@ -39,12 +58,27 @@ app.config.update(
 
 
 # ---------- Veritabanı ----------
+def baglanti_ac():
+    if POSTGRES:
+        return psycopg.connect(DATABASE_URL, row_factory=dict_row)
+    baglanti = sqlite3.connect(DB_YOLU)
+    baglanti.row_factory = sqlite3.Row
+    baglanti.execute("PRAGMA foreign_keys = ON")
+    return baglanti
+
+
 def db():
+    """İstek başına tek bir veritabanı bağlantısı açar."""
     if "db" not in g:
-        g.db = sqlite3.connect(DB_YOLU)
-        g.db.row_factory = sqlite3.Row
-        g.db.execute("PRAGMA foreign_keys = ON")
+        g.db = baglanti_ac()
     return g.db
+
+
+def calistir(sql, parametreler=()):
+    """Sorguları yazarken ? kullanıyoruz; PostgreSQL için %s'e çeviriyoruz."""
+    if POSTGRES:
+        sql = sql.replace("?", "%s")
+    return db().execute(sql, parametreler)
 
 
 @app.teardown_appcontext
@@ -54,26 +88,62 @@ def baglantiyi_kapat(_hata):
         baglanti.close()
 
 
-def veritabani_hazirla():
-    with sqlite3.connect(DB_YOLU) as baglanti:
-        baglanti.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS kullanicilar (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                kullanici_adi TEXT NOT NULL UNIQUE COLLATE NOCASE,
-                sifre_ozeti TEXT NOT NULL,
-                olusturma_tarihi TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-            );
+TABLOLAR_POSTGRES = [
+    """
+    CREATE TABLE IF NOT EXISTS kullanicilar (
+        id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        kullanici_adi TEXT NOT NULL,
+        sifre_ozeti TEXT NOT NULL,
+        olusturma_tarihi TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS gorevler (
+        id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        kullanici_id BIGINT NOT NULL
+            REFERENCES kullanicilar(id) ON DELETE CASCADE,
+        baslik TEXT NOT NULL,
+        tamamlandi INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+]
 
-            CREATE TABLE IF NOT EXISTS gorevler (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                kullanici_id INTEGER NOT NULL
-                    REFERENCES kullanicilar(id) ON DELETE CASCADE,
-                baslik TEXT NOT NULL,
-                tamamlandi INTEGER NOT NULL DEFAULT 0
-            );
-            """
-        )
+TABLOLAR_SQLITE = [
+    """
+    CREATE TABLE IF NOT EXISTS kullanicilar (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kullanici_adi TEXT NOT NULL,
+        sifre_ozeti TEXT NOT NULL,
+        olusturma_tarihi TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS gorevler (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kullanici_id INTEGER NOT NULL
+            REFERENCES kullanicilar(id) ON DELETE CASCADE,
+        baslik TEXT NOT NULL,
+        tamamlandi INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+]
+
+# Kullanıcı adı büyük/küçük harfe bakmadan benzersiz olsun (Ali = ali)
+BENZERSIZ_INDEKS = (
+    "CREATE UNIQUE INDEX IF NOT EXISTS kullanici_adi_benzersiz "
+    "ON kullanicilar (LOWER(kullanici_adi))"
+)
+
+
+def veritabani_hazirla():
+    baglanti = baglanti_ac()
+    try:
+        for sorgu in (TABLOLAR_POSTGRES if POSTGRES else TABLOLAR_SQLITE):
+            baglanti.execute(sorgu)
+        baglanti.execute(BENZERSIZ_INDEKS)
+        baglanti.commit()
+    finally:
+        baglanti.close()
 
 
 def gorev_sozluge(satir):
@@ -127,19 +197,20 @@ def kayit():
         return jsonify({"hata": "Şifre en fazla 128 karakter olabilir."}), 400
 
     try:
-        imlec = db().execute(
-            "INSERT INTO kullanicilar (kullanici_adi, sifre_ozeti) VALUES (?, ?)",
+        yeni_id = calistir(
+            "INSERT INTO kullanicilar (kullanici_adi, sifre_ozeti) VALUES (?, ?) RETURNING id",
             (kullanici_adi, generate_password_hash(sifre)),
-        )
-    except sqlite3.IntegrityError:
+        ).fetchone()["id"]
+    except BENZERSIZLIK_HATASI:
+        db().rollback()
         return jsonify({"hata": "Bu kullanıcı adı alınmış. Başka bir ad dene."}), 409
 
-    yeni_id = imlec.lastrowid
     # Yeni üyeye başlangıç görevleri (Tkinter sürümündeki gibi)
-    db().executemany(
-        "INSERT INTO gorevler (kullanici_id, baslik) VALUES (?, ?)",
-        [(yeni_id, b) for b in ("Ders çalış", "Spor yap", "Kitap oku")],
-    )
+    for baslik in ("Ders çalış", "Spor yap", "Kitap oku"):
+        calistir(
+            "INSERT INTO gorevler (kullanici_id, baslik) VALUES (?, ?)",
+            (yeni_id, baslik),
+        )
     db().commit()
 
     session.clear()
@@ -158,8 +229,9 @@ def giris():
     kullanici_adi = str(veri.get("kullanici_adi", "")).strip()
     sifre = str(veri.get("sifre", ""))
 
-    satir = db().execute(
-        "SELECT * FROM kullanicilar WHERE kullanici_adi = ?", (kullanici_adi,)
+    satir = calistir(
+        "SELECT * FROM kullanicilar WHERE LOWER(kullanici_adi) = LOWER(?)",
+        (kullanici_adi,),
     ).fetchone()
 
     if satir is None or not check_password_hash(satir["sifre_ozeti"], sifre):
@@ -190,7 +262,7 @@ def ben():
 @app.get("/api/gorevler")
 @giris_gerekli
 def gorevleri_listele():
-    satirlar = db().execute(
+    satirlar = calistir(
         "SELECT * FROM gorevler WHERE kullanici_id = ? ORDER BY id",
         (session["kullanici_id"],),
     ).fetchall()
@@ -207,12 +279,11 @@ def gorev_ekle():
     if len(baslik) > 200:
         return jsonify({"hata": "Görev en fazla 200 karakter olabilir."}), 400
 
-    imlec = db().execute(
-        "INSERT INTO gorevler (kullanici_id, baslik) VALUES (?, ?)",
+    satir = calistir(
+        "INSERT INTO gorevler (kullanici_id, baslik) VALUES (?, ?) RETURNING *",
         (session["kullanici_id"], baslik),
-    )
+    ).fetchone()
     db().commit()
-    satir = db().execute("SELECT * FROM gorevler WHERE id = ?", (imlec.lastrowid,)).fetchone()
     return jsonify(gorev_sozluge(satir)), 201
 
 
@@ -221,21 +292,20 @@ def gorev_ekle():
 def gorev_guncelle(gorev_id):
     veri = request.get_json(silent=True) or {}
     tamamlandi = 1 if veri.get("tamamlandi") else 0
-    imlec = db().execute(
-        "UPDATE gorevler SET tamamlandi = ? WHERE id = ? AND kullanici_id = ?",
+    satir = calistir(
+        "UPDATE gorevler SET tamamlandi = ? WHERE id = ? AND kullanici_id = ? RETURNING *",
         (tamamlandi, gorev_id, session["kullanici_id"]),
-    )
+    ).fetchone()
     db().commit()
-    if imlec.rowcount == 0:
+    if satir is None:
         return jsonify({"hata": "Görev bulunamadı."}), 404
-    satir = db().execute("SELECT * FROM gorevler WHERE id = ?", (gorev_id,)).fetchone()
     return jsonify(gorev_sozluge(satir))
 
 
 @app.delete("/api/gorevler/<int:gorev_id>")
 @giris_gerekli
 def gorev_sil(gorev_id):
-    imlec = db().execute(
+    imlec = calistir(
         "DELETE FROM gorevler WHERE id = ? AND kullanici_id = ?",
         (gorev_id, session["kullanici_id"]),
     )
